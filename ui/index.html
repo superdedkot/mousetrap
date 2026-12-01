@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru" class="ui-scrollbar-visible">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мышеловка</title>
+  <script src="http://astra-plugin.localhost/bridge/astra-bridge.js"></script>
+  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header class="panel masthead">
+      <h1><img class="brand-icon" src="icon.svg" alt="" width="48" height="48"> Мышеловка <small>Бета</small></h1>
+      <p class="muted"><strong>Не антивирус.</strong> Показывает, какие программы обращались к файлу-приманке. Срабатывание — повод проверить программу, а не доказательство заражения. Что делать дальше, решаешь ты.</p>
+      <div class="toolbar">
+        <nav aria-label="Разделы Мышеловки"><button id="show-load" aria-controls="load" aria-pressed="true">Нагрузка</button><button id="show-audit" aria-controls="audit" aria-pressed="false">Приманка</button></nav>
+        <p id="connection" class="muted" role="status">Подключение к Астре…</p>
+      </div>
+    </header>
+    <section id="load" class="panel">
+      <h2>Журнал нагрузки</h2>
+      <p id="gpu"></p>
+      <p class="muted">Замер примерно каждые 3 секунды. Запись появляется после двух замеров от 10% GPU или 5% CPU. Вкладка не обязана быть открыта.</p>
+      <div class="scroll ui-scrollbar-visible" tabindex="0" role="region" aria-label="Таблица нагрузки"><table><thead><tr><th scope="col">Период</th><th scope="col">Процесс</th><th scope="col">Устройство</th><th scope="col">Пик</th></tr></thead><tbody id="loads"></tbody></table></div>
+      <p id="load-empty" class="muted empty">Нет записей.</p>
+    </section>
+    <section id="audit" class="panel" hidden>
+      <h2>Файл-приманка</h2>
+      <p id="audit-state" class="status" role="status"></p>
+      <div class="actions">
+        <button id="enable" class="primary">Включить приманку</button><button id="disable" hidden>Остановить наблюдение</button>
+        <button id="probe" hidden>Проверить аудит</button><button id="defender">Открыть защиту Windows</button>
+      </div>
+      <p class="muted">При включении Windows попросит подтверждение администратора. Настройки аудита сохраняются, а сбор останавливается вместе с плагином. Астра не получает доступ к журналу безопасности.</p>
+      <code id="bait" class="path-box"></code>
+      <p id="action" role="status"></p>
+      <p class="muted">Только вымышленные данные. Самопроверки не считаются чужими обращениями. Срабатывание не доказывает заражение.</p>
+      <div id="events"></div>
+      <p id="audit-empty" class="muted empty" hidden>Нет зарегистрированных сторонних обращений.</p>
+    </section>
+  </main>
+</body>
+</html>

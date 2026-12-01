@@ -1,0 +1,19 @@
+[plugin]
+id = "mousetrap"
+name = "Мышеловка"
+version = "0.1.6"
+min_astra_version = "0.2.6"
+description = "Not an antivirus: logs which Windows programs access a decoy file for you to investigate. Also records CPU and GPU activity."
+author = "Доктор Кот"
+license = "MIT"
+
+[entry]
+command = "python"
+args = ["-m", "src.plugin"]
+runtimes = ["python"]
+
+[capabilities]
+ui_contributions = true
+
+[platform]
+os = ["windows"]

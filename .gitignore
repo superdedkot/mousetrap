@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+*.astraplugin
+*.log
+*.sqlite3*
+.astra-venv.json
+conformance.json

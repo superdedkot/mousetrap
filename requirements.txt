@@ -1,0 +1,7 @@
+# Runtime dependency set tested with Python 3.13 on Windows.
+astra-plugin-sdk==0.6.2
+grpcio==1.84.0
+grpcio-tools==1.84.0
+protobuf==7.36.2
+setuptools==84.0.0
+typing-extensions==4.16.0
