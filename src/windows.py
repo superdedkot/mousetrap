@@ -157,3 +157,19 @@ $s = Get-AuthenticodeSignature -LiteralPath $p
 $h = Get-FileHash -LiteralPath $p -Algorithm SHA256
 @{signature=[string]$s.Status; publisher=$s.SignerCertificate.Subject; sha256=$h.Hash} | ConvertTo-Json -Compress
 '''
+
+
+def inspect_local_file(path):
+    """Inspect the current file without executing it or accepting a network path."""
+    fixed = C.WinDLL('kernel32').GetDriveTypeW
+    fixed.argtypes = [C.c_wchar_p]
+    fixed.restype = C.c_uint32
+    if (not path or not path.is_absolute() or not re.fullmatch(r'[A-Za-z]:', path.drive)
+            or ':' in str(path)[2:] or fixed(path.anchor) != 3):
+        raise ValueError('Для проверки нужен файл на локальном диске')
+    resolved = path.resolve(strict=True)
+    if os.path.normcase(str(path)) != os.path.normcase(str(resolved)):
+        raise ValueError('Путь перенаправлен; проверка пропущена')
+    if not resolved.is_file() or resolved.stat().st_size > 128 * 1024 * 1024:
+        raise ValueError('Файл недоступен или больше 128 МиБ')
+    return powershell(SIGNATURE, {'MT_PATH': str(resolved)})

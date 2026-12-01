@@ -3,11 +3,17 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
+from threading import Event, Lock
 import unittest
+from unittest.mock import Mock, patch
 
-from src.journal import Journal, audit_events, touch_bait
-from src.audit_helper import command, NATIVE
-from src.windows import ENGINE, SAMPLE, adapters, powershell, process_image
+from src.journal import Journal, audit_events, touch_bait, control_fingerprint
+from src.audit_helper import AuditHelper, command, NATIVE
+from src.baits import targets, check_file
+from src.telemetry import Telemetry
+from src.plugin import Collector, probe_verified
+from src.windows import ENGINE, SAMPLE, adapters, powershell, process_image, rows
 
 
 class Beta(unittest.TestCase):
@@ -17,18 +23,220 @@ class Beta(unittest.TestCase):
         self.root = Path(folder.name)
         self.journal = Journal(self.root / 'journal.sqlite3')
 
+    def test_monitoring_stop_restart_and_disconnect(self):
+        helper = AuditHelper()
+        with patch('src.audit_helper.Thread'), patch('src.audit_helper.time.time', side_effect=[100, 108, 110, 120, 155]):
+            helper.start(())
+            first = helper.generation
+            self.assertTrue(helper._receive(first, {'events': '<Events/>'}))
+            self.assertTrue(helper._receive(first, {'events': '<Events/>'}))
+            self.assertEqual(helper.snapshot(with_status=True)[-1], {
+                'since': 100, 'last_received': 108, 'interruption': None, 'id': None, 'history_error': ''})
+            helper.stop()
+            helper.start(())
+            self.assertFalse(helper._receive(first, {'events': '<Events/>'}))
+            helper._finish(first, 'old connection')
+            self.assertEqual(helper.snapshot()[0], 'starting')
+            second = helper.generation
+            self.assertTrue(helper._receive(second, {'events': '<Events/>'}))
+            status = helper.snapshot(with_status=True)[-1]
+            self.assertEqual(status['interruption'], {'at': 110, 'reason': 'stopped', 'last_received': 108})
+            self.assertFalse(probe_verified(105, status['since'], 125))
+            self.assertTrue(probe_verified(121, status['since'], 125))
+            helper._finish(second, 'timeout')
+            state, error, _, since, status = helper.snapshot(with_status=True)
+            self.assertEqual((state, error, since), ('off', 'timeout', 0))
+            self.assertEqual(status['interruption'], {'at': 155, 'reason': 'disconnected', 'last_received': 120})
+
+    def test_session_history_survives_shutdown_and_unclean_exit(self):
+        first = AuditHelper(self.journal)
+        with patch('src.audit_helper.Thread'), patch('src.audit_helper.time.time', side_effect=[100, 108, 110, 120, 128, 150, 155]):
+            first.start(())
+            first._receive(first.generation, {'events': '<Events/>'})
+            first._receive(first.generation, {'events': '<Events/>'})
+            first.stop('shutdown')
+            first.start(())
+            first._receive(first.generation, {'events': '<Events/>'})
+            first._receive(first.generation, {'events': '<Events/>'})
+            # Reopen without a stop/finish call to simulate a terminated process.
+            reopened = Journal(self.root / 'journal.sqlite3')
+            second = AuditHelper(reopened)
+            second.start(())
+            second._receive(second.generation, {'events': '<Events/>'})
+            active_id = second.snapshot(with_status=True)[-1]['id']
+            second._finish(second.generation, 'timeout')
+        active, unclean, shutdown = reopened.session_history()
+        self.assertEqual(active['id'], active_id)
+        self.assertEqual((active['started'], active['ended'], active['reason']), (150, 155, 'disconnected'))
+        self.assertEqual((unclean['started'], unclean['last_received'], unclean['ended'], unclean['reason']),
+                         (120, 128, None, None))
+        self.assertEqual((shutdown['started'], shutdown['last_received'], shutdown['ended'], shutdown['reason']),
+                         (100, 108, 110, 'shutdown'))
+
+    def test_control_fingerprint_detects_content_changes(self):
+        p = self.root / 'control.txt'
+        p.write_bytes(b'synthetic control document')
+        original = control_fingerprint(p)
+        self.assertEqual(original, control_fingerprint(p))
+        p.write_bytes(b'changed control document')
+        self.assertNotEqual(original, control_fingerprint(p))
+        p.write_bytes(b'x' * 4097)
+        with self.assertRaises(RuntimeError):
+            control_fingerprint(p)
+        p.unlink()
+        with self.assertRaises(FileNotFoundError):
+            control_fingerprint(p)
+
     def test_helper_argument_validation(self):
-        path = r'C:\Users\demo\AppData\Local\AstraMousetrap\Demo Browser Profile\Saved Logins.json'
-        args = command(path, 43123, 'a' * 64)
+        with patch.dict(os.environ, {'LOCALAPPDATA': r'C:\Users\demo\AppData\Local',
+                                     'APPDATA': r'C:\Users\demo\AppData\Roaming'}):
+            paths = [str(path) for path, _ in targets().values()]
+            args = command(paths, 43123, 'a' * 64)
+            for bad in ([paths[0]], [paths[0], paths[0]], [paths[0], r'C:\Windows\file.txt']):
+                with self.assertRaises(ValueError):
+                    command(bad, 43123, 'a' * 64)
         source = base64.b64decode(args.split()[-1]).decode('utf-16le')
         self.assertIn('IPAddress]::Loopback, 43123', source)
         self.assertIn('EventID=4663', source)
         self.assertIn('Exception.GetBaseException()', source)
         self.assertIn('ACCESS_SYSTEM_SECURITY | READ_CONTROL | FILE_READ_ATTRIBUTES', NATIVE)
-        self.assertIn(base64.b64encode(path.encode()).decode(), source)
+        self.assertIn(base64.b64encode(json.dumps(paths).encode()).decode(), source)
         self.assertLess(len(args), 32767)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows only')
+    def test_helper_decodes_two_separate_paths_in_windows_powershell(self):
+        with patch.dict(os.environ, {'LOCALAPPDATA': 'C:\\Users\\имя с пробелом\\AppData\\Local',
+                                     'APPDATA': 'C:\\Users\\имя с пробелом\\AppData\\Roaming'}):
+            paths = [str(path) for path, _ in targets().values()]
+            args = command(paths, 43123, 'a' * 64)
+        source = base64.b64decode(args.split()[-1]).decode('utf-16le')
+        # Execute only the generated decoder, without opening the socket or touching audit policy.
+        decoder, separator, _ = source.partition('$client = ')
+        self.assertTrue(separator)
+        result = powershell(decoder + r'''
+$actual = @(foreach ($path in $paths) {
+    if ($path -isnot [string]) { throw 'Expected a single file path' }
+    $path
+})
+ConvertTo-Json -InputObject $actual -Compress
+''')
+        self.assertEqual(result, paths)
+
+    def test_bait_creation_never_overwrites_existing_file(self):
+        path = self.root / 'Exports' / 'Accounts.csv'
+        identity = check_file(path, b'accounts', create=True)
+        self.assertEqual(check_file(path, b'accounts', identity), identity)
+        path.write_bytes(b'unrelated data')
+        with self.assertRaises(RuntimeError):
+            check_file(path, b'accounts', create=True)
+        self.assertEqual(path.read_bytes(), b'unrelated data')
+
+    def test_probe_and_test_are_attributed_to_the_correct_bait(self):
+        self.journal.add_probe(10, 'python.exe', 1000, 1001)
+        self.journal.add_audit([(1, 1000.1, 10, 'python.exe', 'read', 'accounts'),
+                                (2, 1002, 20, 'python.exe', 'read', 'backup'),
+                                (3, 1003, 20, 'python.exe', 'read', 'accounts')])
+        self.assertIsNone(self.journal.test_read(20, 1002, 1002.5, 'accounts'))
+        self.assertEqual(self.journal.test_read(20, 1002, 1004, 'accounts'), {'at': 1003})
+        snap = self.journal.snapshot()
+        self.assertEqual(snap['bait_probes'], {'accounts': 1000.1})
+        self.assertEqual([(r['bait'], r['test']) for r in snap['audit']], [('accounts', 1), ('backup', 0)])
+
+    def test_audit_summary_counts_distinct_events_excluding_self_checks(self):
+        self.journal.add_probe(10, 'python.exe', 1000, 1001)
+        events = [(1, 1000.1, 10, 'python.exe', 'read'),
+                  (2, 1002, 20, 'notepad.exe', 'read'),
+                  (3, 1003, 21, 'notepad.exe', 'read')]
+        self.assertEqual(self.journal.add_audit(events), [(2, 1002), (3, 1003)])
+        self.assertEqual(self.journal.add_audit(events), [])
+        self.assertEqual(self.journal.snapshot()['audit_summary'], [
+            {'path': 'notepad.exe', 'count': 2, 'first': 1002, 'last': 1003}])
+        self.assertEqual(self.journal.snapshot()['audit_count'], 2)
+
+    def test_bait_test_only_matches_external_read_by_pid_and_time(self):
+        self.journal.add_probe(10, 'python.exe', 1000, 1001)
+        self.journal.add_audit([(1, 1000.1, 10, 'python.exe', 'read'),
+                                (2, 1002, 20, 'python.exe', 'write'),
+                                (3, 1003, 20, 'python.exe', 'read+write')])
+        self.assertIsNone(self.journal.test_read(10, 1000, 1001))
+        self.assertIsNone(self.journal.test_read(20, 1001, 1002.5))
+        self.assertIsNone(self.journal.test_read(21, 1002, 1004))
+        self.assertEqual(self.journal.test_read(20, 1002, 1004), {'at': 1003})
+
+    def test_sound_is_opt_in_and_persists(self):
+        self.assertEqual(self.journal.sound_choice(), 0)
+        self.journal.set_sound(3)
+        reopened = Journal(self.root / 'journal.sqlite3')
+        self.assertEqual(reopened.sound_choice(), 3)
         with self.assertRaises(ValueError):
-            command(r'C:\Windows\file.txt', 43123, 'a' * 64)
+            reopened.set_sound(99)
+        reopened.set_sound(0)
+        self.assertEqual(self.journal.sound_choice(), 0)
+
+    def test_auto_sound_reports_off_cooldown_and_busy(self):
+        collector = Mock(journal=self.journal, last_sound=None)
+        with patch('src.plugin.time.monotonic', side_effect=[100, 101, 105, 140]):
+            Collector.notify(collector)
+            self.assertEqual(collector.sound_status['state'], 'off')
+            collector.start_sound.assert_not_called()
+            self.journal.set_sound(3)
+            Collector.notify(collector)
+            self.assertEqual(collector.sound_status['state'], 'playing')
+            collector.start_sound.assert_called_once_with(3, collector.sound_status, voice=False)
+            Collector.notify(collector)
+            self.assertEqual(collector.sound_status['state'], 'cooldown')
+            self.assertEqual(collector.start_sound.call_count, 1)
+            collector.start_sound.return_value = False
+            Collector.notify(collector)
+            self.assertEqual(collector.sound_status['state'], 'busy')
+
+    def test_voice_is_off_by_default_and_persists(self):
+        self.assertFalse(self.journal.voice_enabled())
+        self.journal.set_voice(True)
+        self.assertTrue(Journal(self.root / 'journal.sqlite3').voice_enabled())
+        with self.assertRaises(ValueError):
+            self.journal.set_voice(1)
+        self.journal.set_voice(False)
+        self.assertFalse(self.journal.voice_enabled())
+
+    def test_voice_follows_signal_and_keeps_playback_lock(self):
+        player = Mock(stop=Event(), sound_lock=Lock())
+        player.play_voice.side_effect = lambda: self.assertTrue(player.sound_lock.locked())
+        status = {'state': 'playing'}
+        self.assertTrue(Collector.start_sound(player, 3, status, voice=True))
+        self.assertTrue(player.sound_lock.acquire(timeout=3))
+        player.sound_lock.release()
+        self.assertEqual([entry[0] for entry in player.method_calls], ['play_sound', 'play_voice'])
+        self.assertEqual(status['state'], 'completed')
+
+    def test_sound_worker_does_not_interrupt_playback_and_reports_result(self):
+        entered, finish = Event(), Event()
+
+        def playback(_choice):
+            entered.set()
+            if not finish.wait(3):
+                raise RuntimeError('test playback timeout')
+
+        collector = Mock(stop=Event(), sound_lock=Lock(), play_sound=Mock(side_effect=playback))
+        status = {'state': 'playing'}
+        try:
+            self.assertTrue(Collector.start_sound(collector, 3, status))
+            self.assertTrue(entered.wait(3))
+            self.assertFalse(Collector.start_sound(collector, 2))
+            collector.play_sound.assert_called_once_with(3)
+            collector.play_voice.assert_not_called()
+        finally:
+            finish.set()
+        self.assertTrue(collector.sound_lock.acquire(timeout=3))
+        collector.sound_lock.release()
+        self.assertEqual(status['state'], 'completed')
+        self.assertGreaterEqual(status['duration'], 0)
+        collector.play_sound.side_effect = RuntimeError('test playback error')
+        self.assertTrue(Collector.start_sound(collector, 3, status))
+        self.assertTrue(collector.sound_lock.acquire(timeout=3))
+        collector.sound_lock.release()
+        self.assertEqual(status['state'], 'error')
+        self.assertEqual(status['error'], 'test playback error')
 
     def test_legacy_probe_reclassified_without_hiding_other_python(self):
         launcher = r'C:\plugin\.venv\Scripts\python.exe'
@@ -99,6 +307,25 @@ class Beta(unittest.TestCase):
         self.assertFalse(s['gpuError'])
         self.assertTrue(labels)
         print('GPU rows:', len(s['gpu']), 'matched:', sum(bool(ENGINE.fullmatch(r['Name'])) for r in s['gpu']), flush=True)
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('MT_LIVE_TEST'), 'optional Windows test')
+    def test_native_telemetry(self):
+        sampler = Telemetry()
+        self.addCleanup(sampler.close)
+        previous = sampler.read()
+        own = next(p for p in previous['processes'] if p['pid'] == os.getpid())
+        self.assertEqual(os.path.normcase(own['path']), os.path.normcase(process_image()))
+        self.assertIsNotNone(own['started'])
+        self.assertIsNotNone(own['cpu'])
+        time.sleep(1)
+        current = sampler.read()
+        self.assertIsNone(current['gpuError'])
+        after = next(p for p in current['processes'] if p['pid'] == os.getpid())
+        self.assertEqual(after['started'], own['started'])
+        self.assertGreaterEqual(after['cpu'], own['cpu'])
+        self.assertTrue(all(ENGINE.fullmatch(e['Name']) for e in current['gpu']))
+        _, measured = rows(current, {p['pid']: p for p in previous['processes']}, 1, adapters(), os.cpu_count() or 1)
+        print('Native active adapters:', sorted({p['adapter'] for p, _ in measured.values() if 'adapter' in p}), flush=True)
 
 
 if __name__ == '__main__':

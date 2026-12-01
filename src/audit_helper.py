@@ -6,10 +6,12 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 from threading import Lock, Thread
 import time
 
 from .windows import POWERSHELL, AUDIT
+from .baits import targets
 
 
 NATIVE = r'''
@@ -103,7 +105,9 @@ public static class CanaryAudit {
 WORKER = r'''
 $ErrorActionPreference='Stop'
 $decode = { param($s) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
-$path = & $decode '__PATH__'
+# Windows PowerShell 5.1 emits the parsed JSON array as a single pipeline item.
+# Assign it directly so foreach sees the individual paths, not a nested array.
+$paths = ConvertFrom-Json -InputObject (& $decode '__PATH__')
 $client = [Net.Sockets.TcpClient]::new()
 $client.Connect([Net.IPAddress]::Loopback, __PORT__)
 $client.SendTimeout = 4000
@@ -113,16 +117,20 @@ try {
     $writer.WriteLine('__TOKEN__')
     $writer.WriteLine('{"state":"configuring"}')
     Add-Type -TypeDefinition (& $decode '__NATIVE__')
-    [CanaryAudit]::Enable($path)
+    foreach ($path in $paths) { [CanaryAudit]::Enable($path) }
     $tool = Join-Path ([Environment]::SystemDirectory) 'auditpol.exe'
     $report = & $tool /set '/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}' /success:enable
     if ($LASTEXITCODE -ne 0) { throw "auditpol: $($report -join ' ')" }
-    $env:MT_LITERAL = "'" + $path + "'"
     $read = {
 __AUDIT__
     }
     while ($true) {
-        $json = & $read
+        $parts = foreach ($path in $paths) {
+            $env:MT_LITERAL = "'" + $path + "'"
+            $xml = (& $read) | ConvertFrom-Json
+            $xml.Substring(8, $xml.Length - 17)
+        }
+        $json = ('<Events>' + ($parts -join '') + '</Events>') | ConvertTo-Json -Compress
         $writer.WriteLine('{"events":' + $json + '}')
         Start-Sleep -Seconds 8
     }
@@ -136,15 +144,17 @@ __AUDIT__
 '''
 
 
-def command(path, port, token):
-    path = str(path)
+def command(paths, port, token):
+    paths = [str(path) for path in paths]
     if not 1 <= int(port) <= 65535 or not re.fullmatch(r'[a-f0-9]{64}', token):
         raise ValueError('Некорректные параметры локального соединения')
-    if (not re.fullmatch(r"[A-Za-z]:\\[^'\r\n]+\\AstraMousetrap\\Demo Browser Profile\\Saved Logins\.json", path, re.I)
-            or any(p in ('.', '..') for p in path.split('\\'))):
-        raise ValueError('Ожидался локальный файл-приманка в профиле Windows')
+    allowed = {os.path.normcase(str(path)) for path, _ in targets().values()}
+    if (len(paths) != len(allowed) or {os.path.normcase(path) for path in paths} != allowed
+            or any(not re.fullmatch(r"[A-Za-z]:\\[^:'\r\n]+", path)
+                   or any(p in ('.', '..') for p in path.split('\\')) for path in paths)):
+        raise ValueError('Ожидались только предусмотренные файлы-приманки Windows')
     b64 = lambda text: base64.b64encode(text.encode('utf-8')).decode('ascii')
-    source = (WORKER.replace('__PATH__', b64(path)).replace('__PORT__', str(int(port)))
+    source = (WORKER.replace('__PATH__', b64(json.dumps(paths))).replace('__PORT__', str(int(port)))
               .replace('__TOKEN__', token).replace('__NATIVE__', b64(NATIVE)).replace('__AUDIT__', AUDIT))
     return '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' + base64.b64encode(source.encode('utf-16le')).decode('ascii')
 
@@ -162,9 +172,14 @@ def elevate(args):
 
 
 class AuditHelper:
-    def __init__(self):
+    def __init__(self, journal=None):
         self.lock = Lock()
+        self.journal = journal
+        self.session_id = None
+        self.history_error = ''
         self.state, self.error, self.latest, self.last = 'off', '', None, 0
+        self.last_received = None
+        self.interruption = None
         self.generation = 0
         self.connection = None
 
@@ -175,11 +190,15 @@ class AuditHelper:
             self.generation += 1
             generation = self.generation
             self.state, self.error, self.latest, self.last = 'starting', '', None, 0
+            self.last_received = None
+            self.session_id = None
         Thread(target=self._run, args=(path, generation), daemon=True).start()
 
-    def stop(self):
+    def stop(self, reason='stopped'):
         with self.lock:
             self.generation += 1
+            if self.state == 'on':
+                self._record_interruption(reason)
             self.state, self.error, self.latest, self.last = 'off', '', None, 0
             if self.connection:
                 try:
@@ -187,6 +206,43 @@ class AuditHelper:
                 except OSError:
                     pass
                 self.connection = None
+
+    def _record_interruption(self, reason):
+        # Called under lock; keep the last interruption across re-enabling.
+        self.interruption = {'at': time.time(), 'reason': reason,
+                             'last_received': self.last_received}
+        if self.journal is not None and self.session_id is not None:
+            try:
+                self.journal.end_session(self.session_id, self.interruption['at'], reason)
+            except sqlite3.Error as exc:
+                self.history_error = str(exc)
+
+    def _receive(self, generation, message):
+        with self.lock:
+            if generation != self.generation:
+                return False
+            if message.get('error'):
+                raise RuntimeError(str(message['error'])[:300])
+            if isinstance(message.get('events'), str):
+                now = time.time()
+                if self.state != 'on':
+                    self.last = now
+                self.last_received = now
+                self.state, self.latest = 'on', message['events']
+                if self.journal is not None:
+                    try:
+                        self.session_id = self.journal.record_session_reply(self.session_id, self.last, now)
+                    except sqlite3.Error as exc:
+                        self.history_error = str(exc)
+            return True
+
+    def _finish(self, generation, error):
+        with self.lock:
+            if generation == self.generation:
+                if self.state == 'on':
+                    self._record_interruption('disconnected')
+                self.connection = None
+                self.state, self.error, self.latest, self.last = 'off', error, None, 0
 
     def _run(self, path, generation):
         token = secrets.token_hex(32)
@@ -212,25 +268,19 @@ class AuditHelper:
                             line = stream.readline(4_000_000)
                             if not line:
                                 raise RuntimeError('Помощник завершился. Включи приманку снова.')
-                            message = json.loads(line)
-                            with self.lock:
-                                if generation != self.generation:
-                                    return
-                                if message.get('error'):
-                                    raise RuntimeError(str(message['error'])[:300])
-                                if isinstance(message.get('events'), str):
-                                    now = time.time()
-                                    if self.state != 'on':
-                                        self.last = now
-                                    self.state, self.latest = 'on', message['events']
+                            if not self._receive(generation, json.loads(line)):
+                                return
         except Exception as exc:
             error = str(exc)
         finally:
-            with self.lock:
-                if generation == self.generation:
-                    self.connection = None
-                    self.state, self.error, self.latest = 'off', error, None
+            self._finish(generation, error)
 
-    def snapshot(self):
+    def snapshot(self, *, with_status=False):
         with self.lock:
-            return self.state, self.error, self.latest, self.last
+            state = self.state, self.error, self.latest, self.last
+            if with_status:
+                return (*state, {'since': self.last or None, 'last_received': self.last_received,
+                                 'id': self.session_id if self.state == 'on' else None,
+                                 'history_error': self.history_error,
+                                 'interruption': self.interruption.copy() if self.interruption else None})
+            return state

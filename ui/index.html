@@ -12,7 +12,7 @@
   <main>
     <header class="panel masthead">
       <h1><img class="brand-icon" src="icon.svg" alt="" width="48" height="48"> Мышеловка <small>Бета</small></h1>
-      <p class="muted"><strong>Не антивирус.</strong> Показывает, какие программы обращались к файлу-приманке. Срабатывание — повод проверить программу, а не доказательство заражения. Что делать дальше, решаешь ты.</p>
+      <p class="muted"><strong>Не антивирус.</strong> «Мышеловка» помогает заметить возможную кражу данных, регистрируя обращения к файлам-приманкам. Срабатывание — не доказательство заражения. Для проверки системы и защиты используй плагин вместе с антивирусом.</p>
       <div class="toolbar">
         <nav aria-label="Разделы Мышеловки"><button id="show-load" aria-controls="load" aria-pressed="true">Нагрузка</button><button id="show-audit" aria-controls="audit" aria-pressed="false">Приманка</button></nav>
         <p id="connection" class="muted" role="status">Подключение к Астре…</p>
@@ -26,17 +26,59 @@
       <p id="load-empty" class="muted empty">Нет записей.</p>
     </section>
     <section id="audit" class="panel" hidden>
-      <h2>Файл-приманка</h2>
+      <h2>Файлы-приманки</h2>
       <p id="audit-state" class="status" role="status"></p>
+      <p id="audit-session" class="muted" role="status" hidden></p>
+      <p id="audit-interruption" class="muted" role="status" hidden></p>
+      <p id="audit-history-error" class="muted" role="status" hidden></p>
+      <details id="audit-history" hidden>
+        <summary>История сеансов наблюдения</summary>
+        <ul id="audit-history-list"></ul>
+      </details>
+      <label for="audit-sound">Звук при новом стороннем обращении</label>
+      <div class="actions sound-actions">
+        <select id="audit-sound" disabled>
+          <option value="0">Выключено</option>
+          <option value="1">Системный звук Windows</option>
+          <option value="2">Тревожная сирена 4</option>
+          <option value="3">Военная сирена</option>
+          <option value="4">Тревожная сирена 5</option>
+        </select>
+        <button id="preview-sound" type="button" disabled>Прослушать</button>
+      </div>
+      <label><input id="voice-alert" type="checkbox" disabled> Голосовое сообщение после сигнала</label>
+      <p class="muted">Автоматический сигнал звучит не чаще раза в 30 секунд, даже при закрытой вкладке, пока наблюдение работает.</p>
+      <p id="sound-status" class="muted" role="status" hidden></p>
+      <p id="preview-status" class="muted" role="status" hidden></p>
       <div class="actions">
-        <button id="enable" class="primary">Включить приманку</button><button id="disable" hidden>Остановить наблюдение</button>
-        <button id="probe" hidden>Проверить аудит</button><button id="defender">Открыть защиту Windows</button>
+        <button id="enable" class="primary">Включить приманки</button><button id="disable" hidden>Остановить наблюдение</button>
+        <button id="probe" hidden>Проверить аудит</button><button id="test-bait" type="button" hidden disabled>Тест приманки</button><button id="defender">Открыть защиту Windows</button>
       </div>
       <p class="muted">При включении Windows попросит подтверждение администратора. Настройки аудита сохраняются, а сбор останавливается вместе с плагином. Астра не получает доступ к журналу безопасности.</p>
-      <code id="bait" class="path-box"></code>
+      <div id="bait-status" role="status"></div>
+      <label id="bait-selection" hidden>Приманка для теста
+        <select id="bait-target">
+          <option value="accounts">Экспорт аккаунтов</option>
+          <option value="backup">Файл восстановления</option>
+        </select>
+      </label>
       <p id="action" role="status"></p>
+      <p id="bait-test-status" role="status" hidden></p>
       <p class="muted">Только вымышленные данные. Самопроверки не считаются чужими обращениями. Срабатывание не доказывает заражение.</p>
+      <h2>История обращений по пути программы</h2>
+      <p id="audit-count" class="status" role="status"></p>
+      <label for="audit-filter">Поиск по пути программы</label>
+      <input id="audit-filter" type="search" placeholder="Например, powershell.exe" autocomplete="off">
+      <div class="actions">
+        <label>Приманка <select id="audit-target"><option value="">Все</option><option value="accounts">Экспорт аккаунтов</option><option value="backup">Файл восстановления</option><option value="legacy">Прежняя версия</option></select></label>
+        <label><input id="hide-tests" type="checkbox"> Скрыть тестовые чтения</label>
+      </div>
+      <p id="filter-count" class="muted"></p>
+      <p id="copy-status" role="status"></p>
+      <div id="audit-summary"></div>
+      <p class="muted">Повторные события Windows не обязательно означают отдельные запуски программы. Путь к файлу может принадлежать разным версиям приложения.</p>
       <div id="events"></div>
+      <p id="filter-empty" class="muted" hidden>Нет совпадений среди отображаемых записей.</p>
       <p id="audit-empty" class="muted empty" hidden>Нет зарегистрированных сторонних обращений.</p>
     </section>
   </main>
