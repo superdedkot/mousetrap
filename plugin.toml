@@ -1,10 +1,10 @@
 [plugin]
 id = "mousetrap"
 name = "Мышеловка"
-version = "0.1.27"
+version = "0.1.29"
 min_astra_version = "0.2.6"
 description = "Not an antivirus. Mousetrap uses decoy files to help spot data-stealing malware. Use it alongside an antivirus for malware scanning and protection."
-author = "Доктор Кот"
+author = "Super DeD KoT"
 license = "MIT"
 
 [entry]
