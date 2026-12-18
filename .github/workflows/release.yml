@@ -5,7 +5,7 @@ name: Release
 
 on:
   push:
-    tags: ["0.1.*"]
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -17,5 +17,5 @@ jobs:
     uses: mihailinl/AstraPlugins/.github/workflows/plugin-release.yml@468a9731577f28055cec8009411dce75bf52908c
     with:
       plugin-dir: .
-      tag-prefix: ""
+      tag-prefix: "v"
       linux-packages: ""
